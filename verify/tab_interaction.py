@@ -12,6 +12,7 @@ import win32ui
 from PIL import Image
 
 from chrome_smoke import user, browser
+from tab_input import inject, input_service, move
 
 
 class Site(BaseHTTPRequestHandler):
@@ -73,14 +74,8 @@ def tab_icon_visible(title):
 
 
 def place(hwnd, x, y, width, height):
-    assert user.SetWindowPos(hwnd, 0, x, y, width, height, 0x40)
+    assert user.SetWindowPos(hwnd, win32con.HWND_TOPMOST, x, y, width, height, 0x40)
     win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-
-
-def move(xy):
-    x, y = xy
-    screen_x, screen_y, width, height = (user.GetSystemMetrics(i) for i in (76, 77, 78, 79))
-    win32api.mouse_event(0xC001, round((x-screen_x)*65535/(width-1)), round((y-screen_y)*65535/(height-1)), 0, 0)
 
 
 def pointer(hwnd, xy):
@@ -92,16 +87,16 @@ def pointer(hwnd, xy):
 def hover_and_focus_address():
     left, top, _, bottom = win32gui.GetWindowRect(browser.hwnd)
     pointer(browser.hwnd, (left + 35, bottom - 65))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+    inject("LeftDown")
+    inject("LeftUp")
     time.sleep(1.4)
     assert not browser.element("Ctrl+L", "ToolTip")
-    win32api.keybd_event(win32con.VK_CONTROL, 0, 0)
+    inject("KeyDown", win32con.VK_CONTROL)
     try:
-        win32api.keybd_event(ord("L"), 0, 0)
-        win32api.keybd_event(ord("L"), 0, win32con.KEYEVENTF_KEYUP)
+        inject("KeyDown", ord("L"))
+        inject("KeyUp", ord("L"))
     finally:
-        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP)
+        inject("KeyUp", win32con.VK_CONTROL)
     browser.until(lambda: item("地址", "Edit").element_info.element.CurrentHasKeyboardFocus, "Ctrl+L")
 
 
@@ -110,7 +105,7 @@ def drag_out(title):
     x, y = tab.mid_point().x, tab.mid_point().y
     first = browser.hwnd
     pointer(first, (x, y))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+    inject("LeftDown")
     try:
         for dy in (3, 10, 22, 40, 68, 95, 135, 176):
             move((x + dy // 3, y + dy))
@@ -136,7 +131,7 @@ def drag_out(title):
         item("Preserved", "Button")
         return first, second
     finally:
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        inject("LeftUp")
 
 
 def merge(first, second, title="Edited page", button="Preserved"):
@@ -146,14 +141,14 @@ def merge(first, second, title="Edited page", button="Preserved"):
     browser.attach(first)
     dest = item("新标签", "TabItem").rectangle().mid_point()
     pointer(second, (source.x, source.y))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+    inject("LeftDown")
     try:
         for step in range(1, 21):
             move((source.x+(dest.x-source.x)*step//20, source.y+(dest.y-source.y)*step//20))
             time.sleep(.02)
         item(title, "TabItem")
     finally:
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        inject("LeftUp")
     browser.until(lambda: browser.windows() == [first], "empty window closed after merge")
     item(button, "Button")
     assert Site.visits == 1
@@ -163,28 +158,26 @@ def zoom_page():
     field = item("Page field", "Edit")
     point = field.rectangle().mid_point()
     pointer(browser.hwnd, (point.x, point.y))
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+    inject("LeftDown")
+    inject("LeftUp")
     item("页面缩放 100%", "Text")
-    win32api.keybd_event(win32con.VK_CONTROL, 0, 0)
+    inject("KeyDown", win32con.VK_CONTROL)
     try:
-        win32api.mouse_event(win32con.MOUSEEVENTF_WHEEL, 0, 0, 120)
+        inject("Wheel", 120)
         browser.until(lambda: next((el for el in browser.win.descendants(control_type="Text")
             if el.element_info.name.startswith("页面缩放 ") and el.element_info.name != "页面缩放 100%"), None), "wheel zoom")
-        win32api.keybd_event(ord("0"), 0, 0)
-        win32api.keybd_event(ord("0"), 0, win32con.KEYEVENTF_KEYUP)
+        inject("KeyDown", ord("0"))
+        inject("KeyUp", ord("0"))
     finally:
-        win32api.keybd_event(win32con.VK_CONTROL, 0, win32con.KEYEVENTF_KEYUP)
+        inject("KeyUp", win32con.VK_CONTROL)
     item("页面缩放 100%", "Text")
 
 
-if __name__ == "__main__":
-    browser.exe = Path(sys.argv[1])
+def run():
     browser.proc = None
     server = ThreadingHTTPServer(("127.0.0.1", 0), Site)
     base = f"http://127.0.0.1:{server.server_port}"
     Thread(target=server.serve_forever, daemon=True).start()
-    cursor = win32api.GetCursorPos()
     try:
         browser.launch(base + "/live")
         place(browser.hwnd, 120, 90, 930, 610)
@@ -222,9 +215,15 @@ if __name__ == "__main__":
         browser.until(lambda: not win32gui.IsWindow(original), "native host released with its last WebView")
         print("Independent window merged; page remained interactive and its native host was released.", flush=True)
     finally:
-        move(cursor)
         if browser.proc and browser.proc.poll() is None:
             for handle in browser.windows():
                 browser.user.PostMessageW(handle, 0x10, 0, 0)
             browser.proc.wait(timeout=8)
         server.shutdown()
+
+
+if __name__ == "__main__":
+    browser.exe = Path(sys.argv[1])
+    assert browser.exe.parent.name.split("_")[0] != "whit.browser", "Use an isolated test package."
+    with input_service():
+        run()

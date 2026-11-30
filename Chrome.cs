@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
 using Windows.UI;
@@ -24,11 +25,14 @@ sealed partial class Browser
     const double ToolbarButtonSize = 32;
     const double AddressHeight = 36;
     const int DwmBorderColor = 34;
+    const int DwmCloak = 13;
     const string Shield = "\uEA18";
     const string Search = "\uE721";
+    static readonly TimeSpan FastMotion = TimeSpan.FromMilliseconds(167);
 
     readonly Grid root = new() { KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden };
     readonly Grid webHost = new();
+    Browser? unusedTearOut;
     readonly Grid startPage = new() { Visibility = Visibility.Collapsed };
     readonly TabView tabs = new()
     {
@@ -66,6 +70,7 @@ sealed partial class Browser
     };
     readonly StackPanel privateMark = new() { Orientation = Orientation.Horizontal, Spacing = 14 };
     readonly SolidColorBrush clear = new(Microsoft.UI.Colors.Transparent);
+    readonly UISettings systemColors = new();
     readonly SolidColorBrush canvas = new(), ink = new(), muted = new();
 
     TextBox? AddressEditor => VisualTreeHelper.GetChildrenCount(address) > 0 &&
@@ -112,6 +117,8 @@ sealed partial class Browser
         ConfigureStart();
 
         var viewport = new Grid();
+        var clip = ElementCompositionPreview.GetElementVisual(viewport);
+        clip.Clip = clip.Compositor.CreateInsetClip();
         viewport.Children.Add(webHost);
         viewport.Children.Add(startPage);
         foreach (FrameworkElement element in new FrameworkElement[] { tabs, toolbar, notice, viewport })
@@ -125,16 +132,21 @@ sealed partial class Browser
         ConfigureTitleBar();
 
         tabs.AddTabButtonClick += (_, _) => AddTab(focus: true);
-        tabs.TabCloseRequested += (_, e) => CloseTab(documents[e.Tab]);
+        tabs.TabCloseRequested += (_, e) => { if (documents.TryGetValue(e.Tab, out var tab)) CloseTab(tab, fromStrip: true); };
         tabs.TabTearOutWindowRequested += (_, e) =>
         {
             app.TearOutWindow = app.OpenWindow(forTearOut: true);
+            // WinUI briefly shows this empty window behind the source to prime its paint loop.
+            app.TearOutWindow.Cloak(true);
             e.NewWindowId = app.TearOutWindow.AppWindow.Id;
         };
         tabs.TabTearOutRequested += (_, e) =>
         {
             if (app.TearOutWindow is { } target && e.Items[0] is TabViewItem item)
-                MoveTab(item, target, 0);
+            {
+                if (MoveTab(item, target, 0)) target.Cloak(false);
+                else if (target.documents.Count == 0) unusedTearOut = target;
+            }
         };
         tabs.ExternalTornOutTabsDropping += (_, e) =>
             e.AllowDrop = e.Items[0] is TabViewItem item && app.Windows.Any(w => w != this && w.documents.ContainsKey(item));
@@ -145,30 +157,49 @@ sealed partial class Browser
             app.TearOutWindow = source;
             source.MoveTab(item, this, e.DropIndex);
         };
-        Tab? shown = null;
+        TabWebRuntime? shown = null;
         tabs.SelectionChanged += (_, _) =>
         {
-            if (shown?.Owner == this && shown.Web is { } previous) previous.Visibility = Visibility.Collapsed;
-            shown = ActiveTab;
-            if (shown?.Web is { } view) view.Visibility = Visibility.Visible;
+            var next = ActiveTab;
+            if (next == shown) return;
+            if (inspecting is not null) dialog?.Hide();
+            if (closingBackdrop != shown) ReleaseBackdrop();
+            if (next?.Web is { } view) view.Visibility = Visibility.Visible;
+            if (shown?.Owner == this && shown.Web is { } previous && shown != closingBackdrop)
+                previous.Visibility = Visibility.Collapsed;
             startSearch.Text = "";
             notice.IsOpen = false;
             Refresh(true);
             LoadSelected();
+            shown = next;
         };
         address.Loaded += (_, _) =>
         {
             if (AddressEditor is { } editor) editor.MaxLength = 8192;
         };
         address.KeyDown += (_, e) => { if (e.Key == VirtualKey.Escape) Refresh(true); };
-        address.TextChanged += (box, e) =>
+        string? pendingQuery = null;
+        bool suggesting = false;
+        address.TextChanged += async (box, e) =>
         {
-            if (e.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
-            var query = box.Text.Trim();
-            List<string>? matches = null;
-            if (query.Length > 0 && ActiveTab is { Private: false })
-                Save(() => matches = store.Suggest(query));
-            box.ItemsSource = matches;
+            pendingQuery = e.Reason == AutoSuggestionBoxTextChangeReason.UserInput &&
+                !app.Privacy.Clearing && ActiveTab is { Private: false } ? box.Text.Trim() : null;
+            if (pendingQuery is null or "") { box.ItemsSource = null; return; }
+            if (suggesting) return;
+            suggesting = true;
+            try
+            {
+                while (!closed && pendingQuery is { Length: > 0 } query && ActiveTab is { Private: false } tab)
+                {
+                    pendingQuery = null;
+                    var generation = app.Privacy.DataGeneration;
+                    var matches = await store.Suggest(query);
+                    if (!closed && ActiveTab == tab && generation == app.Privacy.DataGeneration && box.Text.Trim() == query)
+                        box.ItemsSource = matches;
+                }
+            }
+            catch (IOException) { Note("无法读取浏览记录"); }
+            finally { suggesting = false; }
         };
         address.QuerySubmitted += async (_, e) => await Submit(e.ChosenSuggestion as string ?? e.QueryText);
         startSearch.QuerySubmitted += async (_, e) => await Submit(e.QueryText);
@@ -180,6 +211,7 @@ sealed partial class Browser
         Shortcut(VirtualKey.Tab, () => Switch(-1), VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift);
         Shortcut(VirtualKey.N, () => AddTab(isPrivate: true, focus: true), VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift);
         Shortcut(VirtualKey.D, ToggleBookmark);
+        Shortcut(VirtualKey.F, async () => await FindOnPage());
         Shortcut(VirtualKey.H, async () => await Library(false));
         Shortcut(VirtualKey.J, async () => await Downloads());
         Shortcut(VirtualKey.R, Reload);
@@ -188,10 +220,24 @@ sealed partial class Browser
         Shortcut(VirtualKey.Right, () => { if (forward.IsEnabled) ActiveTab?.Core?.GoForward(); }, VirtualKeyModifiers.Menu);
     }
 
+    void RevealPage()
+    {
+        if (!systemColors.AnimationsEnabled) return;
+        var page = startPage.Visibility == Visibility.Visible ? startPage : webHost;
+        var visual = ElementCompositionPreview.GetElementVisual(page);
+        visual.CenterPoint = new((float)page.ActualWidth / 2, (float)page.ActualHeight / 2, 0);
+        var scale = visual.Compositor.CreateVector3KeyFrameAnimation();
+        scale.InsertKeyFrame(0, new(1.025f, 1.025f, 1));
+        scale.InsertKeyFrame(1, Vector3.One, visual.Compositor.CreateCubicBezierEasingFunction(new(0, 0), new(0, 1)));
+        scale.Duration = FastMotion;
+        visual.StartAnimation("Scale", scale);
+    }
+
     void ConfigureTitleBar()
     {
         var drag = new Grid { Background = clear, MinWidth = 64, Height = tabs.Height };
         tabs.TabStripFooter = drag;
+        ConfigureTabLayout(drag);
         ExtendsContentIntoTitleBar = true;
 
         var window = AppWindow;
@@ -200,8 +246,13 @@ sealed partial class Browser
         caption.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
         caption.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
         var nonClient = InputNonClientPointerSource.GetForWindowId(window.Id);
+        nonClient.ExitedMoveSize += (_, _) =>
+        {
+            if (unusedTearOut is not { } empty) return;
+            unusedTearOut = null;
+            DispatcherQueue.TryEnqueue(() => { if (!empty.closed && empty.documents.Count == 0) empty.CloseBrowser(); });
+        };
         var appearance = ThemeSettings.CreateForWindowId(window.Id);
-        var systemColors = new UISettings();
         var dragRect = new RectInt32();
         root.LayoutUpdated += UpdateDragArea;
         appearance.Changed += AppearanceChanged;
@@ -265,6 +316,8 @@ sealed partial class Browser
         var scale = xaml.RasterizationScale;
         var inset = new Thickness(caption.LeftInset / scale, 0, caption.RightInset / scale, 0);
         if (!tabs.Margin.Equals(inset)) tabs.Margin = inset;
+        double viewportWidth = Math.Max(0, xaml.Size.Width - inset.Left - inset.Right);
+        if (tabs.Width != viewportWidth) tabs.Width = viewportWidth;
         var minimum = (int)Math.Ceiling(440 * scale);
         if (AppWindow.Presenter is OverlappedPresenter presenter && presenter.PreferredMinimumWidth != minimum)
             presenter.PreferredMinimumWidth = minimum;
@@ -334,7 +387,9 @@ sealed partial class Browser
     async Task Submit(string query)
     {
         var input = query.Trim();
-        if (input.Length > 0 && ActiveTab is { } tab) await Navigate(tab, Address(input));
+        if (input.Length == 0 || ActiveTab is not { } tab) return;
+        if (AddressPolicy.Resolve(input, app.Preferences.SearchEngine) is { } url) await tab.Navigate(url);
+        else Note("地址无效或过长");
     }
 
     void Refresh(bool updateAddress = false)
@@ -347,7 +402,7 @@ sealed partial class Browser
             address.Text = tab?.Url?.AbsoluteUri ?? "";
         }
         var privateMode = tab?.Private == true;
-        privateLabel.Visibility = privateMode ? Visibility.Visible : Visibility.Collapsed;
+        privateLabel.Visibility = privateMode || closingBackdrop?.Private == true ? Visibility.Visible : Visibility.Collapsed;
         privateMark.Visibility = privateMode ? Visibility.Visible : Visibility.Collapsed;
         wordmark.Visibility = privateMode ? Visibility.Collapsed : Visibility.Visible;
         startPage.Visibility = tab is { Url: null, Loading: false } ? Visibility.Visible : Visibility.Collapsed;
@@ -433,6 +488,12 @@ sealed partial class Browser
     }
 
     static Color Gray(int shade) => Color.FromArgb(255, (byte)shade, (byte)shade, (byte)shade);
+
+    void Cloak(bool hide)
+    {
+        uint value = hide ? 1u : 0u;
+        DwmSetWindowAttribute(WinRT.Interop.WindowNative.GetWindowHandle(this), DwmCloak, in value, sizeof(uint));
+    }
 
     [LibraryImport("dwmapi.dll")]
     private static partial int DwmSetWindowAttribute(nint window, int attribute, in uint value, int size);

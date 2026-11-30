@@ -23,8 +23,8 @@ public sealed partial class App : Application
 
     internal Store Store { get; private set; } = null!;
     internal IReadOnlyList<Browser> Windows => windows;
-    internal bool HttpsOnly, Strict, Clearing;
-    internal int SearchEngine;
+    internal BrowserPreferences Preferences { get; private set; } = null!;
+    internal PrivacyCoordinator Privacy { get; private set; } = null!;
 
     [STAThread]
     static void Main(string[] args)
@@ -45,7 +45,7 @@ public sealed partial class App : Application
             pending.Enqueue(ActivationUrl(e));
             if (Volatile.Read(ref app) is { } running) running.dispatcher.TryEnqueue(running.OpenPending);
         };
-        var url = args.Select(Browser.WebUrl).FirstOrDefault(uri => uri is not null) ?? ActivationUrl(activation);
+        var url = args.Select(AddressPolicy.WebUrl).FirstOrDefault(uri => uri is not null) ?? ActivationUrl(activation);
         Start(_ =>
         {
             SynchronizationContext.SetSynchronizationContext(
@@ -64,10 +64,8 @@ public sealed partial class App : Application
     protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
     {
         Store = new(Path.Combine(dataPath, "whit.db"));
-        HttpsOnly = Store.Setting("https") != 0;
-        Strict = Store.Setting("strict") != 0;
-        var engine = Store.Setting("search");
-        if (engine >= 0 && engine < Browser.SearchEngines.Length) SearchEngine = (int)engine;
+        Preferences = new(Store);
+        Privacy = new(Store, Preferences);
         foreach (var session in Store.Session().GroupBy(tab => tab.Window)) OpenWindow(session);
         if (windows.Count == 0) OpenWindow();
         if (initialUrl is not null) windows[^1].Open(initialUrl);
@@ -134,7 +132,7 @@ public sealed partial class App : Application
 
     static Uri? ActivationUrl(AppActivationArguments args)
     {
-        if (args.Data is IProtocolActivatedEventArgs protocol) return Browser.WebUrl(protocol.Uri.AbsoluteUri);
+        if (args.Data is IProtocolActivatedEventArgs protocol) return AddressPolicy.WebUrl(protocol.Uri.AbsoluteUri);
         if (args.Data is not ILaunchActivatedEventArgs { Arguments.Length: > 0 } launch) return null;
         var argv = CommandLineToArgvW(launch.Arguments, out var count);
         if (argv == 0) return null;
@@ -142,7 +140,7 @@ public sealed partial class App : Application
         {
             for (var i = 0; i < count; i++)
                 if (Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) is { } value &&
-                    Browser.WebUrl(value) is { } url) return url;
+                    AddressPolicy.WebUrl(value) is { } url) return url;
             return null;
         }
         finally { LocalFree(argv); }

@@ -1,45 +1,48 @@
+using static Whit.AddressPolicy;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.Web.WebView2.Core;
 using Windows.ApplicationModel;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Whit;
 
 sealed partial class Browser
 {
-    CoreWebView2TrackingPreventionLevel TrackingLevel => app.Strict
-        ? CoreWebView2TrackingPreventionLevel.Strict : CoreWebView2TrackingPreventionLevel.Balanced;
-
     MenuFlyout Menu()
     {
         var menu = new MenuFlyout();
         Add("新窗口", "\uE8A7", () => { app.OpenWindow(); return Task.CompletedTask; });
         Add("隐私标签", Shield, () => { AddTab(isPrivate: true, focus: true); return Task.CompletedTask; });
-        var move = new MenuFlyoutSubItem { Text = "移动当前标签", Icon = Icon("\uE8AB") };
+        var move = new Submenu(menu, "移动当前标签", "\uE8AB");
         menu.Items.Add(move);
         menu.Items.Add(new MenuFlyoutSeparator());
         Add("书签", "\uE734", () => Library(true));
         Add("历史", "\uE81C", () => Library(false));
         Add("下载", "\uE896", Downloads);
+        var find = Add("页面内查找", Search, FindOnPage);
+        find.KeyboardAcceleratorTextOverride = "Ctrl+F";
+        var resources = Add("资源嗅探", "\uE950", InspectResources);
         menu.Items.Add(new MenuFlyoutSeparator());
-        var search = new MenuFlyoutSubItem { Icon = Icon(Search) };
+        var search = new Submenu(menu, "搜索引擎", Search);
         for (var i = 0; i < SearchEngines.Length; i++)
         {
             var index = i;
             var engine = new RadioMenuFlyoutItem { Text = SearchEngines[i].Name, GroupName = "SearchEngine" };
             engine.Click += (_, _) =>
             {
-                if (app.SearchEngine != index && Save(() => store.SetSearchEngine(index)))
-                    app.SearchEngine = index;
+                Save(() => app.Preferences.SetSearchEngine(index));
+                menu.Hide();
             };
-            search.Items.Add(engine);
+            search.Choices.Items.Add(engine);
         }
         menu.Opening += (_, _) =>
         {
             FillMoveMenu(move);
-            var engine = (RadioMenuFlyoutItem)search.Items[app.SearchEngine];
+            find.IsEnabled = resources.IsEnabled = ActiveTab is { Core: not null, Url: not null };
+            var engine = (RadioMenuFlyoutItem)search.Choices.Items[app.Preferences.SearchEngine];
             search.Text = $"搜索引擎（{engine.Text}）";
             engine.IsChecked = true;
         };
@@ -53,11 +56,12 @@ sealed partial class Browser
         Add("退出", "\uE8BB", () => { app.Quit(this); return Task.CompletedTask; });
         return menu;
 
-        void Add(string label, string icon, Func<Task> run)
+        MenuFlyoutItem Add(string label, string icon, Func<Task> run)
         {
             var item = new MenuFlyoutItem { Text = label, Icon = Icon(icon) };
             item.Click += async (_, _) => await run();
             menu.Items.Add(item);
+            return item;
         }
     }
 
@@ -120,7 +124,7 @@ sealed partial class Browser
         next.Click += (_, _) => { cursors.Push(cursor); cursor = nextCursor; Fill(); };
         Fill();
         await Show(panel);
-        if (selected is not null && !tab.Closed) await Navigate(tab, selected);
+        if (selected is not null && !tab.Closed) await tab.Navigate(selected);
 
         void Fill()
         {
@@ -180,9 +184,60 @@ sealed partial class Browser
         if (ActiveTab is not { } tab) return;
         try
         {
-            if (await Ready(tab) is { } web && ActiveTab == tab) web.OpenDefaultDownloadDialog();
+            if (await tab.Ready() is { } web && ActiveTab == tab) web.OpenDefaultDownloadDialog();
         }
         catch (Exception) { Note("下载面板无法打开"); }
+    }
+
+    async Task FindOnPage()
+    {
+        if (ActiveTab is not { Core: { } web, Url: not null } tab) return;
+        try
+        {
+            tab.Web?.Focus(FocusState.Programmatic);
+            await web.Find.StartAsync(web.Environment.CreateFindOptions());
+        }
+        catch (Exception) { if (ActiveTab == tab) Note("页面查找无法启动"); }
+    }
+
+    async Task InspectResources()
+    {
+        if (dialog is not null || ActiveTab is not { Url: not null } tab) return;
+        var navigation = tab.Navigation;
+        var list = new ListView { MaxHeight = 360 };
+        AutomationProperties.SetName(list, "资源地址");
+        var panel = new ContentDialog
+        {
+            PrimaryButtonText = "复制地址", SecondaryButtonText = "刷新列表",
+            CloseButtonText = "关闭", IsPrimaryButtonEnabled = false,
+        };
+        (string Url, string Type)[] rows = [];
+        void Fill()
+        {
+            list.SelectedIndex = -1;
+            rows = tab.Resources.Snapshot();
+            panel.Title = $"资源嗅探（{rows.Length}）";
+            list.ItemsSource = rows.Select(row => row.Type + "  " + row.Url.Split('?', 2)[0]).ToArray();
+            panel.Content = rows.Length == 0 ? "尚无资源" : list;
+        }
+        list.SelectionChanged += (_, _) => panel.IsPrimaryButtonEnabled = list.SelectedIndex >= 0;
+        panel.SecondaryButtonClick += (_, e) => { e.Cancel = true; Fill(); };
+        Fill();
+        inspecting = tab;
+        try
+        {
+            if (await Show(panel) != ContentDialogResult.Primary || ActiveTab != tab ||
+                tab.Closed || tab.Navigation != navigation || list.SelectedIndex < 0) return;
+        }
+        finally { inspecting = null; }
+        try
+        {
+            var data = new DataPackage();
+            data.SetText(rows[list.SelectedIndex].Url);
+            if (!Clipboard.SetContentWithOptions(data, new() { IsAllowedInHistory = false, IsRoamable = false }))
+                Note("无法复制地址");
+        }
+        catch (Exception) { Note("无法复制地址"); }
     }
 
     async void ShowSite()
@@ -196,15 +251,15 @@ sealed partial class Browser
             PrimaryButtonText = "重置站点权限", CloseButtonText = "关闭",
         };
         if (await Show(panel) != ContentDialogResult.Primary) return;
-        try { await ResetPermissions(web.Profile, origin); }
+        try { await PrivacyCoordinator.ResetPermissions(web.Profile, origin); }
         catch (Exception) { Note("站点权限重置失败"); }
     }
 
     async Task Privacy()
     {
         if (dialog is not null) return;
-        var https = new ToggleSwitch { Header = "仅 HTTPS 导航", IsOn = app.HttpsOnly, OnContent = "开", OffContent = "关" };
-        var tracking = new ToggleSwitch { Header = "严格防跟踪", IsOn = app.Strict, OnContent = "开", OffContent = "关" };
+        var https = new ToggleSwitch { Header = "仅 HTTPS 导航", IsOn = app.Preferences.HttpsOnly, OnContent = "开", OffContent = "关" };
+        var tracking = new ToggleSwitch { Header = "严格防跟踪", IsOn = app.Preferences.Strict, OnContent = "开", OffContent = "关" };
         var wipe = new Button { Content = "清除浏览数据" };
         var permissions = new Button { Content = "重置站点权限" };
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -223,15 +278,13 @@ sealed partial class Browser
         wipe.Click += (_, _) => { next = ClearBrowsing; panel.Hide(); };
         permissions.Click += (_, _) => { next = ClearPermissions; panel.Hide(); };
         if (await Show(panel) == ContentDialogResult.Primary &&
-            Save(() => store.SetPrivacy(https.IsOn, tracking.IsOn)))
+            Save(() => app.Preferences.SetPrivacy(https.IsOn, tracking.IsOn)))
         {
-            app.HttpsOnly = https.IsOn;
-            app.Strict = tracking.IsOn;
             try
             {
                 foreach (var window in app.Windows)
                 foreach (var tab in window.documents.Values)
-                    if (tab.Core is { } web) web.Profile.PreferredTrackingPreventionLevel = TrackingLevel;
+                    if (tab.Core is { } web) app.Privacy.ApplyTracking(web.Profile);
             }
             catch (Exception) { Note("防跟踪设置将在下次打开时生效"); }
         }
@@ -241,7 +294,7 @@ sealed partial class Browser
     async Task<CoreWebView2Profile?> RegularProfile()
     {
         var tab = documents.Values.FirstOrDefault(item => !item.Private) ?? AddTab();
-        return (await Ready(tab))?.Profile;
+        return (await tab.Ready())?.Profile;
     }
 
     async Task ClearBrowsing()
@@ -251,18 +304,23 @@ sealed partial class Browser
             Title = "清除浏览数据？", Content = "历史、下载记录、缓存和站点数据",
             PrimaryButtonText = "清除", CloseButtonText = "取消",
         };
-        if (await Show(prompt) != ContentDialogResult.Primary || app.Clearing || closed) return;
-        app.Clearing = true;
+        if (await Show(prompt) != ContentDialogResult.Primary || closed) return;
         try
         {
-            if (await RegularProfile() is not { } profile) return;
-            await profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.BrowsingHistory |
-                CoreWebView2BrowsingDataKinds.DownloadHistory | CoreWebView2BrowsingDataKinds.DiskCache |
-                CoreWebView2BrowsingDataKinds.AllSite);
-            if (Save(store.ClearHistory)) Note("浏览数据已清除");
+            if (await app.Privacy.ClearBrowsing(RegularProfile, ClearTransientData, Save))
+                Note("浏览数据已清除");
         }
         catch (Exception) { Note("浏览数据清除失败"); }
-        finally { app.Clearing = false; }
+    }
+
+    void ClearTransientData()
+    {
+        foreach (var window in app.Windows)
+        {
+            window.address.ItemsSource = null;
+            if (window.inspecting is not null) window.dialog?.Hide();
+            foreach (var tab in window.documents.Values) tab.Resources.Clear();
+        }
     }
 
     async Task ClearPermissions()
@@ -274,16 +332,9 @@ sealed partial class Browser
         if (await Show(prompt) != ContentDialogResult.Primary) return;
         try
         {
-            if (await RegularProfile() is { } profile) await ResetPermissions(profile);
+            if (await RegularProfile() is { } profile) await PrivacyCoordinator.ResetPermissions(profile);
         }
         catch (Exception) { Note("站点权限重置失败"); }
-    }
-
-    static async Task ResetPermissions(CoreWebView2Profile profile, string? origin = null)
-    {
-        foreach (var setting in await profile.GetNonDefaultPermissionSettingsAsync())
-            if (origin is null || string.Equals(origin, setting.PermissionOrigin.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-                await profile.SetPermissionStateAsync(setting.PermissionKind, setting.PermissionOrigin, CoreWebView2PermissionState.Default);
     }
 
     async Task<ContentDialogResult> Show(ContentDialog panel)

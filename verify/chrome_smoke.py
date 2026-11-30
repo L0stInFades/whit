@@ -97,9 +97,13 @@ if __name__ == "__main__":
         browser.close()
         browser.launch()
         check_strip(4)
-        for _ in range(3):
-            browser.click(auto_id="CloseButton")
-        browser.click(auto_id="CloseButton")
+        for remaining in range(4, 0, -1):
+            current = next(tab for tab in browser.win.descendants(control_type="TabItem")
+                           if tab.iface_selection_item.CurrentIsSelected and tab.is_enabled())
+            current.children(control_type="Button")[0].iface_invoke.Invoke()
+            if remaining > 1:
+                browser.until(lambda: len(browser.win.descendants(control_type="TabItem")) == remaining - 1,
+                              "closed header finished its exit")
         assert browser.proc.wait(timeout=8) == 0
         print("Caption drag zone, native maximize/restore and interactive tabs at both widths.")
     finally:

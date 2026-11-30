@@ -5,17 +5,20 @@ namespace Whit;
 sealed partial class Store : IDisposable
 {
     readonly nint db;
+    readonly string path;
     public readonly record struct Page(long Id, string Url, string Title, long Stamp);
     public const int MaxIconBytes = 16 * 1024;
     public readonly record struct SessionTab(int Window, string Url, string Title, bool Selected, byte[]? Icon);
 
-    public Store(string path)
+    public Store(string path, bool readOnly = false)
     {
-        var result = sqlite3_open(path, out db);
+        this.path = path;
+        var result = sqlite3_open_v2(path, out db, readOnly ? 1 : 6, 0);
         try
         {
             Check(result);
             Check(sqlite3_busy_timeout(db, 100));
+            if (readOnly) return;
             Check(sqlite3_exec(db, """
                 PRAGMA journal_mode=WAL;
                 PRAGMA secure_delete=ON;
@@ -82,7 +85,13 @@ sealed partial class Store : IDisposable
         return pages;
     }
 
-    public List<string> Suggest(string search)
+    public Task<List<string>> Suggest(string search) => Task.Run(() =>
+    {
+        using var reader = new Store(path, readOnly: true);
+        return reader.ReadSuggestions(search);
+    });
+
+    List<string> ReadSuggestions(string search)
     {
         const int limit = 8;
         var urls = new List<string>(limit);
@@ -202,7 +211,7 @@ sealed partial class Store : IDisposable
     public void Dispose() { if (db != 0) sqlite3_close(db); }
 
     const string Sqlite = "winsqlite3.dll";
-    [LibraryImport(Sqlite, StringMarshalling = StringMarshalling.Utf8)] private static partial int sqlite3_open(string path, out nint db);
+    [LibraryImport(Sqlite, StringMarshalling = StringMarshalling.Utf8)] private static partial int sqlite3_open_v2(string path, out nint db, int flags, nint vfs);
     [LibraryImport(Sqlite)] private static partial int sqlite3_close(nint db);
     [LibraryImport(Sqlite)] private static partial int sqlite3_busy_timeout(nint db, int milliseconds);
     [LibraryImport(Sqlite, StringMarshalling = StringMarshalling.Utf8)] private static partial int sqlite3_exec(nint db, string sql, nint callback, nint state, nint error);
